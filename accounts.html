@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="ar">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>منظومة حسابات المصروفات والإضافات</title>
+    <style>
+        body { font-family: Arial, sans-serif; direction: rtl; padding: 20px; }
+        table { width: 100%; border-collapse: collapse; margin-top: 20px; }
+        th, td { border: 1px solid #ddd; padding: 8px; text-align: center; }
+        th { background-color: #f2f2f2; }
+        button { padding: 10px; margin: 5px; }
+        #personField { display: none; }
+        .expense-row { background-color: #f9f9f9; }
+    </style>
+</head>
+<body>
+    <h2>منظومة حسابات المصروفات والإضافات</h2>
+    <div>
+        <label>الوصف: </label><input type="text" id="description" required>
+        <label>المبلغ: </label><input type="number" id="amount" required>
+        <label>النوع: </label>
+        <select id="type" onchange="togglePersonField()">
+            <option value="expense">مصروف</option>
+            <option value="income">إضافة</option>
+        </select>
+        <div id="personField">
+            <label>اسم الشخص: </label><input type="text" id="person" placeholder="اسم الشخص الذي أعطى الأموال">
+        </div>
+        <button onclick="addTransaction()">إضافة</button>
+    </div>
+    <div>
+        <button onclick="exportData()">تصدير البيانات</button>
+        <input type="file" id="importFile" accept=".json">
+        <button onclick="importData()">استيراد البيانات</button>
+    </div>
+    <h3>الرصيد: <span id="balance">0</span> ديـنار</h3>
+    <table id="transactionsTable">
+        <thead>
+            <tr>
+                <th>الوصف</th>
+                <th>المبلغ</th>
+                <th>النوع</th>
+                <th>اسم الشخص</th>
+                <th>التاريخ</th>
+            </tr>
+        </thead>
+        <tbody id="transactionsBody"></tbody>
+    </table>
+
+    <script>
+        let db;
+        const request = indexedDB.open("AccountsDB", 2);
+
+        request.onupgradeneeded = function (event) {
+            db = event.target.result;
+            const store = db.createObjectStore("transactions", { keyPath: "id", autoIncrement: true });
+            store.createIndex("type", "type", { unique: false });
+            store.createIndex("description", "description", { unique: false });
+            store.createIndex("person", "person", { unique: false });
+            console.log("تم إنشاء قاعدة البيانات بنجاح");
+        };
+
+        request.onsuccess = function (event) {
+            db = event.target.result;
+            console.log("تم فتح قاعدة البيانات بنجاح");
+            loadTransactions();
+        };
+
+        request.onerror = function (event) {
+            console.error("خطأ في فتح قاعدة البيانات:", event.target.errorCode);
+        };
+
+        function togglePersonField() {
+            const type = document.getElementById("type").value;
+            const personField = document.getElementById("personField");
+            personField.style.display = type === "income" ? "block" : "none";
+        }
+
+        async function addTransaction() {
+            const description = document.getElementById("description").value.trim();
+            const amount = parseFloat(document.getElementById("amount").value);
+            const type = document.getElementById("type").value;
+            const person = type === "income" ? document.getElementById("person").value.trim() : "";
+
+            if (!description || isNaN(amount) || amount <= 0) {
+                alert("يرجى إدخال الوصف والمبلغ بشكل صحيح!");
+                return;
+            }
+
+            if (type === "income" && !person) {
+                alert("يرجى إدخال اسم الشخص للإضافة!");
+                return;
+            }
+
+            const transaction = {
+                description,
+                amount: type === "expense" ? -Math.abs(amount) : Math.abs(amount),
+                type,
+                person,
+                date: new Date().toISOString(),
+                relatedIncomeId: type === "expense" ? await getLastIncomeId() : null
+            };
+
+            try {
+                const tx = db.transaction(["transactions"], "readwrite");
+                const store = tx.objectStore("transactions");
+                const request = store.add(transaction);
+
+                request.onsuccess = function () {
+                    console.log("تمت إضافة المعاملة بنجاح:", transaction);
+                    document.getElementById("description").value = "";
+                    document.getElementById("amount").value = "";
+                    document.getElementById("person").value = "";
+                    loadTransactions();
+                };
+
+                request.onerror = function (event) {
+                    console.error("خطأ في إضافة المعاملة:", event.target.errorCode);
+                };
+            } catch (error) {
+                console.error("خطأ غير متوقع:", error);
+            }
+        }
+
+        function getLastIncomeId() {
+            return new Promise((resolve) => {
+                const tx = db.transaction(["transactions"], "readonly");
+                const store = tx.objectStore("transactions");
+                const request = store.openCursor(null, "prev");
+
+                request.onsuccess = function (event) {
+                    const cursor = event.target.result;
+                    if (cursor) {
+                        if (cursor.value.type === "income") {
+                            resolve(cursor.value.id);
+                        } else {
+                            cursor.continue();
+                        }
+                    } else {
+                        resolve(null);
+                    }
+                };
+
+                request.onerror = function () {
+                    console.error("خطأ في استرجاع آخر إضافة");
+                    resolve(null);
+                };
+            });
+        }
+
+        function loadTransactions() {
+            try {
+                const tx = db.transaction(["transactions"], "readonly");
+                const store = tx.objectStore("transactions");
+                const request = store.getAll();
+
+                request.onsuccess = function (event) {
+                    const transactions = event.target.result;
+                    console.log("البيانات المسترجعة:", transactions);
+                    const tbody = document.getElementById("transactionsBody");
+                    tbody.innerHTML = "";
+
+                    let balance = 0;
+                    const groupedTransactions = [];
+
+                    transactions.forEach(t => {
+                        if (t.type === "income") {
+                            groupedTransactions.push({ income: t, expenses: [] });
+                        } else if (t.relatedIncomeId) {
+                            const group = groupedTransactions.find(g => g.income && g.income.id === t.relatedIncomeId);
+                            if (group) group.expenses.push(t);
+                        }
+                    });
+
+                    groupedTransactions.forEach(group => {
+                        const income = group.income;
+                        balance += income.amount;
+                        const row = document.createElement("tr");
+                        row.innerHTML = `
+                            <td>${income.description}</td>
+                            <td>${Math.abs(income.amount)}</td>
+                            <td>إضافة</td>
+                            <td>${income.person || "-"}</td>
+                            <td>${new Date(income.date).toLocaleString("ar")}</td>
+                        `;
+                        tbody.appendChild(row);
+
+                        group.expenses.forEach(expense => {
+                            balance += expense.amount;
+                            const expenseRow = document.createElement("tr");
+                            expenseRow.className = "expense-row";
+                            expenseRow.innerHTML = `
+                                <td>↳ ${expense.description}</td>
+                                <td>${Math.abs(expense.amount)}</td>
+                                <td>مصروف</td>
+                                <td>-</td>
+                                <td>${new Date(expense.date).toLocaleString("ar")}</td>
+                            `;
+                            tbody.appendChild(expenseRow);
+                        });
+                    });
+
+                    document.getElementById("balance").textContent = balance.toFixed(2);
+                };
+
+                request.onerror = function (event) {
+                    console.error("خطأ في استرجاع البيانات:", event.target.errorCode);
+                };
+            } catch (error) {
+                console.error("خطأ غير متوقع:", error);
+            }
+        }
+
+        function exportData() {
+            const tx = db.transaction(["transactions"], "readonly");
+            const store = tx.objectStore("transactions");
+            const request = store.getAll();
+
+            request.onsuccess = function (event) {
+                const transactions = event.target.result;
+                const dataStr = JSON.stringify(transactions);
+                const blob = new Blob([dataStr], { type: "application/json" });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement("a");
+                a.href = url;
+                a.download = "transactions.json";
+                a.click();
+                URL.revokeObjectURL(url);
+            };
+
+            request.onerror = function (event) {
+                console.error("خطأ في تصدير البيانات:", event.target.errorCode);
+            };
+        }
+
+        function importData() {
+            const fileInput = document.getElementById("importFile");
+            const file = fileInput.files[0];
+            if (!file) {
+                alert("يرجى اختيار ملف!");
+                return;
+            }
+
+            const reader = new FileReader();
+            reader.onload = function (event) {
+                try {
+                    const transactions = JSON.parse(event.target.result);
+                    const tx = db.transaction(["transactions"], "readwrite");
+                    const store = tx.objectStore("transactions");
+                    store.clear();
+
+                    transactions.forEach(t => store.add(t));
+
+                    tx.oncomplete = function () {
+                        loadTransactions();
+                        alert("تم استيراد البيانات بنجاح!");
+                    };
+                } catch (e) {
+                    alert("خطأ في استيراد البيانات: " + e.message);
+                }
+            };
+            reader.readAsText(file);
+        }
+    </script>
+</body>
+</html>
